@@ -1,10 +1,12 @@
+# app.py  — HemoCast: Cardiac Forecast & O-neg Rotation (with uncertainty bands)
+
 import pandas as pd, numpy as np
 import streamlit as st
 from datetime import timedelta
 
 st.set_page_config(page_title="HemoCast – Cardiac Forecast & O-neg Rotation", layout="wide")
 st.title("HemoCast – Cardiac Forecast & O-neg Rotation")
-st.caption("Upload movement logs (+ optional theatre list). Get 30-day forecasts and rotation alerts.")
+st.caption("Upload movement logs (+ optional theatre list). Get 30-day forecasts with uncertainty and rotation alerts.")
 
 # --- Install deps on Streamlit Cloud if needed
 def ensure_pkg(name):
@@ -14,11 +16,18 @@ def ensure_pkg(name):
         import subprocess, sys
         st.info(f"Installing {name}…")
         subprocess.run([sys.executable, "-m", "pip", "install", name, "-q"], check=True)
+
 ensure_pkg("prophet")
 ensure_pkg("xgboost")
+# Matplotlib for the uncertainty band plot
+try:
+    import matplotlib
+except:
+    ensure_pkg("matplotlib")
 
 from prophet import Prophet
 import xgboost as xgb
+import matplotlib.pyplot as plt
 
 # ------------------ Uploads ------------------
 mv_file = st.file_uploader("Upload movements.csv", type=["csv"])
@@ -40,8 +49,9 @@ if missing:
 mov["transaction_datetime"] = pd.to_datetime(mov["transaction_datetime"], errors="coerce")
 mov["expiry_datetime"] = pd.to_datetime(mov["expiry_datetime"], errors="coerce")
 mov["date"] = pd.to_datetime(mov["transaction_datetime"].dt.date)
-mov["component"] = mov["component"].str.upper().str.strip()
-mov["blood_group"] = mov["blood_group"].str.title().str.strip()
+# If user uploaded normalized file, these will be RBC/PLT/FFP; otherwise keep as-is
+mov["component"] = mov["component"].astype(str).str.upper().str.strip()
+mov["blood_group"] = mov["blood_group"].astype(str).str.title().str.strip()
 mov["ward"] = mov["ward"].astype(str)
 
 # Optional appointments
@@ -62,11 +72,13 @@ if default_ward not in all_wards and all_wards:
     default_ward = all_wards[0]
 
 components_available = sorted(mov["component"].dropna().unique().tolist())
-default_comp = "RBC" if "RBC" in components_available else (components_available[0] if components_available else "RBC")
+# prefer simple labels if present
+preferred_order = ["RBC","PLT","FFP"]
+first_available = next((c for c in preferred_order if c in components_available), (components_available[0] if components_available else "RBC"))
 
 c1, c2 = st.columns(2)
 ward_sel = c1.selectbox("Ward", all_wards, index=all_wards.index(default_ward) if default_ward in all_wards else 0)
-comp_sel = c2.selectbox("Component", components_available, index=components_available.index(default_comp) if default_comp in components_available else 0)
+comp_sel = c2.selectbox("Component", components_available, index=components_available.index(first_available) if first_available in components_available else 0)
 
 # ------------------ Demand (Prophet) ------------------
 mov_in = mov[mov["transaction_type"].str.lower().eq("move in")]
@@ -90,7 +102,7 @@ if apps is not None:
             if pd.api.types.is_numeric_dtype(dfd[col]):
                 dfd[col] = dfd[col].fillna(0)
             else:
-                dfd[col] = dfd[col].fillna(method="ffill")
+                dfd[col] = dfd[col].ffill()
 
 prophet_df = dfd.rename(columns={"date":"ds","units":"y"}).sort_values("ds").reset_index(drop=True)
 
@@ -164,17 +176,31 @@ with tab1:
     st.subheader(f"30-day forecast — {ward_sel} / {comp_sel}")
     hist = prophet_df[["ds","y"]].set_index("ds")
     fc = fcst.set_index("ds")[["yhat","yhat_lower","yhat_upper"]]
-    st.line_chart(pd.concat([hist.rename(columns={"y":"history"}), fc[["yhat"]]], axis=1))
+
+    # === Uncertainty-band plot ===
+    fig, ax = plt.subplots(figsize=(10,4))
+    ax.plot(hist.index, hist["y"], label="History", color="blue")
+    ax.plot(fc.index, fc["yhat"], label="Forecast (yhat)", color="orange")
+    ax.fill_between(fc.index, fc["yhat_lower"], fc["yhat_upper"],
+                    color="orange", alpha=0.2, label="Uncertainty range")
+    ax.set_ylabel("Units")
+    ax.set_title(f"30-day forecast — {ward_sel} / {comp_sel}")
+    ax.legend()
+    st.pyplot(fig)
+
     cA, cB, cC = st.columns(3)
     cA.metric("Demand tomorrow (median)", f"{fc['yhat'].iloc[-30]:.1f}")
     cB.metric("Peak next 7 days", f"{fc['yhat'].iloc[-7:].max():.1f}")
     cC.metric("Avg next 7 days", f"{fc['yhat'].iloc[-7:].mean():.1f}")
-    st.caption("Counts are clipped at 0. For full scientific plots, include uncertainty bands explicitly.")
+    st.caption("Forecast shows uncertainty band (yhat_lower–yhat_upper). Counts clipped at 0.")
 
 with tab2:
     st.subheader("Rotate-today candidates (≤5 days or High/Critical ML risk)")
-    show_cols = ["transaction_datetime","unit_id","component","blood_group","days_to_expiry_at_move","risk_band","risk_p","location","ward"]
-    cand = score_df.query("rotate_today == True").sort_values(["is_o_neg","risk_band","days_to_expiry_at_move"], ascending=[False, False, True])
+    show_cols = ["transaction_datetime","unit_id","component","blood_group",
+                 "days_to_expiry_at_move","risk_band","risk_p","location","ward"]
+    cand = score_df.query("rotate_today == True").sort_values(
+        ["is_o_neg","risk_band","days_to_expiry_at_move"], ascending=[False, False, True]
+    )
     st.dataframe(cand[show_cols], use_container_width=True)
 
 with tab3:
